@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Team Story Poker</title>
+  <style>
+    body { font-family: system-ui, Arial, sans-serif; margin: 0; background: #f6f7f9; color: #1f2937; }
+    .app { max-width: 960px; margin: 0 auto; padding: 24px; }
+    .card { background: white; border-radius: 14px; padding: 18px; margin: 14px 0; box-shadow: 0 2px 12px rgba(0,0,0,.08); }
+    input, button, select { font-size: 16px; padding: 10px 12px; border-radius: 10px; border: 1px solid #d1d5db; }
+    button { cursor: pointer; background: #2563eb; color: white; border: 0; margin: 4px; }
+    button.secondary { background: #6b7280; }
+    button.danger { background: #dc2626; }
+    button.vote { min-width: 56px; background: #111827; }
+    button.selected { background: #16a34a; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .muted { color: #6b7280; }
+    .big { font-size: 22px; font-weight: 700; }
+    table { width: 100%; border-collapse: collapse; }
+    td, th { text-align: left; padding: 8px; border-bottom: 1px solid #e5e7eb; }
+    .pill { display: inline-block; padding: 4px 10px; border-radius: 999px; background: #e5e7eb; }
+  </style>
+</head>
+<body>
+<div class="app">
+  <h1>Team Story Poker</h1>
+
+  <div class="card" id="setup">
+    <h2>Teamraum betreten</h2>
+    <p class="muted">Ein Teamraum bleibt dauerhaft bestehen, solange du denselben Raumnamen nutzt.</p>
+    <div class="row">
+      <input id="roomInput" placeholder="Teamraum, z. B. team-alpha" />
+      <input id="nameInput" placeholder="Dein Name" />
+      <button id="joinBtn">Beitreten</button>
+    </div>
+  </div>
+
+  <div class="card" id="room" style="display:none">
+    <div class="row">
+      <div>
+        <div class="muted">Teamraum</div>
+        <div class="big" id="roomName"></div>
+      </div>
+      <button class="secondary" id="leaveBtn">Raum verlassen</button>
+    </div>
+  </div>
+
+  <div class="card" id="roundCard" style="display:none">
+    <h2>Aktuelle Runde</h2>
+    <div class="row">
+      <input id="storyInput" placeholder="Story/Ticket, optional" style="flex:1; min-width:260px" />
+      <button id="startRoundBtn">Neue Runde starten</button>
+      <button class="danger" id="resetRoomBtn">Raum zurücksetzen</button>
+    </div>
+
+    <p>
+      Status:
+      <span class="pill" id="roundStatus">Keine Runde</span>
+    </p>
+
+    <h3>Deine Schätzung</h3>
+    <div id="voteButtons" class="row"></div>
+
+    <h3>Teilnehmer</h3>
+    <table>
+      <thead><tr><th>Name</th><th>Status</th><th>Stimme</th></tr></thead>
+      <tbody id="participants"></tbody>
+    </table>
+
+    <div id="resultBox" style="display:none">
+      <h3>Ergebnis</h3>
+      <p class="big">
+        Mittelwert: <span id="average"></span> |
+        Median: <span id="median"></span>
+      </p>
+    </div>
+  </div>
+</div>
+
+<script type="module">
+  // 1) Firebase-Projekt erstellen: https://console.firebase.google.com/
+  // 2) Realtime Database aktivieren
+  // 3) Deine Firebase-Konfiguration hier einsetzen
+
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.5/firebase-app.js";
+  import {
+    getDatabase, ref, set, update, onValue, remove, onDisconnect, serverTimestamp
+  } from "https://www.gstatic.com/firebasejs/10.12.5/firebase-database.js";
+
+  // Your web app's Firebase configuration
+const firebaseConfig = {
+  apiKey: "AIzaSyDFNYtd7omoWPXvWqrnVoUWB9cWXvI2N7M",
+  authDomain: "teamfrieden-sp.firebaseapp.com",
+  databaseURL: "https://teamfrieden-sp-default-rtdb.europe-west1.firebasedatabase.app",
+  projectId: "teamfrieden-sp",
+  storageBucket: "teamfrieden-sp.firebasestorage.app",
+  messagingSenderId: "807728492076",
+  appId: "1:807728492076:web:d479b409ac29c3a60e6b89"
+};
+
+  const app = initializeApp(firebaseConfig);
+  const db = getDatabase(app);
+
+  const cards = [0, 0.5, 1, 2, 3, 5, 8, 13, 21, 50,100, "?"];
+
+  let roomId = localStorage.getItem("storyPokerRoom") || "";
+  let userName = localStorage.getItem("storyPokerName") || "";
+  let userId = localStorage.getItem("storyPokerUserId") || crypto.randomUUID();
+  let state = null;
+
+  localStorage.setItem("storyPokerUserId", userId);
+
+  const $ = (id) => document.getElementById(id);
+
+  $("roomInput").value = roomId;
+  $("nameInput").value = userName;
+
+  function cleanRoomName(name) {
+    return name.trim().toLowerCase().replace(/[^a-z0-9-_]/g, "-").slice(0, 60);
+  }
+
+  function roomRef(path = "") {
+    return ref(db, `storyPokerRooms/${roomId}${path ? "/" + path : ""}`);
+  }
+
+  function median(values) {
+    const nums = values.filter(v => typeof v === "number").sort((a,b) => a-b);
+    if (!nums.length) return "-";
+    const mid = Math.floor(nums.length / 2);
+    return nums.length % 2 ? nums[mid] : ((nums[mid - 1] + nums[mid]) / 2);
+  }
+
+  function average(values) {
+    const nums = values.filter(v => typeof v === "number");
+    if (!nums.length) return "-";
+    return Math.round((nums.reduce((a,b) => a + b, 0) / nums.length) * 100) / 100;
+  }
+
+  function render() {
+    if (!state) return;
+
+    $("setup").style.display = "none";
+    $("room").style.display = "block";
+    $("roundCard").style.display = "block";
+    $("roomName").textContent = roomId;
+
+    const round = state.currentRound || null;
+    const participants = state.participants || {};
+    const votes = round?.votes || {};
+    const names = Object.entries(participants);
+
+    $("roundStatus").textContent = round
+      ? `Runde ${round.number || 1}${round.story ? ": " + round.story : ""}`
+      : "Keine Runde";
+
+    $("participants").innerHTML = names.map(([id, p]) => {
+      const hasVote = votes[id] !== undefined;
+      const allVoted = round && names.length > 0 && names.every(([pid]) => votes[pid] !== undefined);
+      const shownVote = !round ? "-" : allVoted ? String(votes[id]) : (hasVote ? "abgegeben" : "offen");
+      return `<tr>
+        <td>${escapeHtml(p.name || "Unbekannt")}</td>
+        <td>${hasVote ? "✅" : "⏳"}</td>
+        <td>${escapeHtml(shownVote)}</td>
+      </tr>`;
+    }).join("");
+
+    const allVoted = round && names.length > 0 && names.every(([pid]) => votes[pid] !== undefined);
+    const voteValues = Object.values(votes).map(v => v === "?" ? "?" : Number(v));
+
+    $("resultBox").style.display = allVoted ? "block" : "none";
+    if (allVoted) {
+      $("average").textContent = average(voteValues);
+      $("median").textContent = median(voteValues);
+    }
+
+    $("voteButtons").innerHTML = cards.map(card => {
+      const selected = round && votes[userId] === card;
+      return `<button class="vote ${selected ? "selected" : ""}" data-vote="${card}">${card}</button>`;
+    }).join("");
+
+    document.querySelectorAll("[data-vote]").forEach(btn => {
+      btn.onclick = () => vote(btn.dataset.vote);
+    });
+  }
+
+  function escapeHtml(value) {
+    return String(value)
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;")
+      .replaceAll("'", "&#039;");
+  }
+
+  async function joinRoom() {
+    roomId = cleanRoomName($("roomInput").value);
+    userName = $("nameInput").value.trim();
+
+    if (!roomId || !userName) {
+      alert("Bitte Teamraum und Namen eingeben.");
+      return;
+    }
+
+    localStorage.setItem("storyPokerRoom", roomId);
+    localStorage.setItem("storyPokerName", userName);
+
+    const participantRef = roomRef(`participants/${userId}`);
+    await set(participantRef, {
+      name: userName,
+      joinedAt: Date.now(),
+      lastSeen: serverTimestamp()
+    });
+
+    onDisconnect(participantRef).update({ lastSeen: serverTimestamp() });
+
+    onValue(roomRef(), (snapshot) => {
+      state = snapshot.val() || {};
+      render();
+    });
+  }
+
+  async function startRound() {
+    const currentNumber = state?.currentRound?.number || 0;
+    await set(roomRef("currentRound"), {
+      number: currentNumber + 1,
+      story: $("storyInput").value.trim(),
+      startedBy: userName,
+      startedAt: Date.now(),
+      votes: {}
+    });
+    $("storyInput").value = "";
+  }
+
+  async function vote(rawVote) {
+    if (!state?.currentRound) {
+      alert("Es läuft noch keine Runde.");
+      return;
+    }
+    const value = rawVote === "?" ? "?" : Number(rawVote);
+    await set(roomRef(`currentRound/votes/${userId}`), value);
+  }
+
+  async function resetRoom() {
+    if (confirm("Den ganzen Raum inklusive Teilnehmer und aktueller Runde zurücksetzen?")) {
+      await remove(roomRef());
+      location.reload();
+    }
+  }
+
+  $("joinBtn").onclick = joinRoom;
+  $("startRoundBtn").onclick = startRound;
+  $("resetRoomBtn").onclick = resetRoom;
+  $("leaveBtn").onclick = () => {
+    localStorage.removeItem("storyPokerRoom");
+    localStorage.removeItem("storyPokerName");
+    location.reload();
+  };
+
+  if (roomId && userName) {
+    joinRoom();
+  }
+</script>
+</body>
+</html>
